@@ -1,0 +1,26 @@
+{
+  "name": "scout-signals",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Scout's own social signal collector: keyword listening on free public networks, stored in Scout's database.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "start": "node src/main.ts",
+    "test": "node --test --test-concurrency=1 test/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "live-check": "node scripts/live-check.ts"
+  },
+  "dependencies": {
+    "pg": "^8.13.0"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "^0.5.11",
+    "@electric-sql/pglite-socket": "^0.2.19",
+    "@types/node": "^22.18.0",
+    "@types/pg": "^8.11.10",
+    "typescript": "^5.9.0"
+  }
+}
