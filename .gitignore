@@ -1,0 +1,8 @@
+node_modules/
+.env
+.env.*
+!.env.example
+*.log
+
+# Live-check output holds real people's posts; keep it out of git.
+docs/live-check-*.md
