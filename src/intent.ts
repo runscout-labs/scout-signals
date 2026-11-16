@@ -124,3 +124,12 @@ export function classify(text: string): Classification {
 export function engagementScore(kind: "like" | "repost", postScore: number) {
   return Math.round(postScore * (kind === "repost" ? 0.55 : 0.5));
 }
+
+/** Score and wording for an intent the AI pass chose. */
+export function scoreForIntent(intent: Exclude<Intent, "noise">) {
+  return BASE[intent];
+}
+
+export function labelForIntent(intent: Exclude<Intent, "noise">) {
+  return LABEL[intent];
+}

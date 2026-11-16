@@ -28,10 +28,12 @@ Not included, and why:
 1. The backend registers a **watch** per campaign: keywords, optional exclude words, optional list of networks.
 2. Every few minutes the service looks for (network, keyword) pairs that are due. A pair is shared by every campaign that watches it, so two customers watching "crm" cost one fetch.
 3. The first search for a keyword looks back 7 days. Later searches take only posts newer than the newest one already seen, newest first, up to a cap.
-4. Every result is re-checked locally (the networks match loosely), then judged by intent rules: asking for a recommendation, complaining about a tool, describing a problem, plain mention, or noise (promotion, hiring, too short). Only intent at or above `MIN_SIGNAL_SCORE` becomes a signal.
-5. Intent posts are followed for a few days: people who like, repost or reply become signals too, at a lower score. People who do not qualify are not stored.
-6. A network that is down or rate-limited retries later with growing gaps (15 minutes, doubling, up to 6 hours) and never blocks the others. Daily quotas (Stack Exchange, YouTube) are counted in the database and never exceeded.
-7. Raw posts are deleted after `RETENTION_DAYS` unless their signal became a lead. YouTube data is always deleted after 30 days, as its rules require.
+4. Every result is re-checked locally (the networks match loosely), then judged by intent rules: asking for a recommendation, complaining about a tool, describing a problem, plain mention, or noise (promotion, hiring, too short). Only intent at or above `MIN_SIGNAL_SCORE` goes on.
+5. **AI check (optional, needs `LLM_API_KEY`):** what the rules let through is read by a language model in batches of 8. It removes marketing written as a question, opinions, and keywords used in another sense, and notes a company the author names. In a live run it turned down 49 of 58 posts the rules had passed. If the model fails or the daily cap is reached, the rules' answer stands.
+6. Intent posts are followed for a few days: people who like, repost or reply become signals too, at a lower score. People who do not qualify are not stored.
+7. Dismissing a signal mutes that person for that campaign, so their next post does not come back.
+8. A network that is down or rate-limited retries later with growing gaps (15 minutes, doubling, up to 6 hours) and never blocks the others. Daily quotas (Stack Exchange, YouTube) are counted in the database and never exceeded.
+9. Raw posts are deleted after `RETENTION_DAYS` unless their signal became a lead. YouTube data is always deleted after 30 days, as its rules require.
 
 Privacy rules built in:
 
@@ -51,8 +53,10 @@ Every request except `/health` is signed with the same scheme as scout-jobs (`x-
 | `PUT /v1/watches` | Create or update a campaign's watch. Body: `{ workspaceId, campaignId, keywords[], excludeKeywords?[], sources?[], enabled? }`. Returns the watch and how many signals were filled in from posts already stored. |
 | `GET /v1/watches?workspaceId=` | A workspace's watches. |
 | `DELETE /v1/watches?workspaceId=&campaignId=` | Remove a watch and its signals. |
-| `GET /v1/signals?workspaceId=` | Signals, newest first. Filters: `campaignId`, `status`, `source`, `minScore`, `since`, `limit` (1-200), `before` (the `next` value of the previous page). |
-| `PATCH /v1/signals/:id` | Body `{ workspaceId, status }`. Status: `new`, `lead_created`, `contacted`, `replied`, `dismissed`. |
+| `GET /v1/signals?workspaceId=` | Signals, newest first. Filters: `campaignId`, `status`, `source`, `minScore`, `since`, `hideDismissed=true`, `limit` (1-200), `before` (the `next` value of the previous page). |
+| `GET /v1/signals/:id?workspaceId=` | One signal. |
+| `PATCH /v1/signals/:id` | Body `{ workspaceId, status }`. Status: `new`, `lead_created`, `contacted`, `replied`, `dismissed`. `dismissed` also mutes that person for that campaign. |
+| `GET /v1/usage?workspaceId=&days=` | A workspace's signals per day, per network and per status, and how many keywords it watches. |
 | `POST /v1/opt-outs` | Body `{ handle, source? }`. Without `source` it applies to every network. |
 | `POST /v1/collect` | Run a collection cycle now. 409 if one is running. |
 | `GET /v1/stats` | Requests used today, posts and signals per network, failing searches, the last run. |
@@ -66,7 +70,8 @@ A signal looks like this:
   "kind": "post", "intent": "asking_recommendation", "score": 85,
   "reason": "Asks for a recommendation (\"can anyone recommend\"); asks a question",
   "status": "new", "createdAt": "…", "occurredAt": "…",
-  "person": { "handle": "jane.acme.com", "name": "Jane Doe", "url": "…", "bio": "…", "website": "https://jane.acme.com" },
+  "judgedBy": "ai",
+  "person": { "handle": "jane.acme.com", "name": "Jane Doe", "url": "…", "bio": "…", "website": "https://jane.acme.com", "company": "Acme", "companyDomain": "jane.acme.com" },
   "text": "Can anyone recommend a CRM for a small agency?",
   "url": "https://bsky.app/profile/…/post/…",
   "post": { "kind": "post", "url": "…", "title": null, "text": "…", "community": null, "postedAt": "…", "author": { "handle": "…", "name": "…", "url": "…" } }
@@ -88,6 +93,10 @@ Optional, to switch on more:
 
 | Name | Effect |
 |---|---|
+| `LLM_API_KEY` | Turns the AI intent check on. Any OpenAI-compatible key; the backend's OpenRouter key works. |
+| `LLM_MODEL` | Model for the AI check. [`openrouter/free`] Tested with `nvidia/nemotron-3-ultra-550b-a55b:free`. |
+| `LLM_BASE_URL` | [`https://openrouter.ai/api/v1`] |
+| `LLM_DAILY_REQUESTS` | Most model calls per day; each call reads up to 8 posts. [300] |
 | `YOUTUBE_API_KEY` | Turns YouTube on. Free key from Google Cloud Console (enable "YouTube Data API v3"). |
 | `STACKEXCHANGE_KEY` | Free key from stackapps.com. Raises the quota from 300 to 10,000 requests a day. |
 | `BLUESKY_HANDLE`, `BLUESKY_APP_PASSWORD` | A Bluesky account and an app password (Settings > Privacy and security > App passwords). Makes search dependable; without it, search uses the open host, which sometimes refuses. |
@@ -143,7 +152,7 @@ A free Render service sleeps without traffic, and the timer sleeps with it. Add 
 
 ## Known limits
 
-- The intent check is rules, not AI. It removes most noise, but marketing posts written as questions still get through. An LLM pass on the survivors is the next step.
+- Without `LLM_API_KEY` the intent check is rules only, and marketing posts written as questions get through. With it, quality depends on the model; a free model can be rate-limited, in which case the rules decide.
 - Mastodon can only be read by hashtag, so a keyword finds posts tagged with it (`#crm`, `#salesautomation`), not every mention.
 - YouTube allows 100 searches a day: each keyword is searched once a day, about 90 keywords in total.
 - Stack Exchange without a key allows 300 requests a day: about 19 keywords at the default three sites.

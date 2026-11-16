@@ -280,7 +280,7 @@ test("likers, reposters and repliers of an intent post become signals; the rest 
   assert.equal(byPerson.liker!.intent, "engaged");
   assert.equal(byPerson.liker!.score, Math.round(byPerson.asker!.score / 2));
   assert.match(byPerson.liker!.reason, /^Liked a post that asks for a recommendation/);
-  assert.deepEqual(byPerson.liker!.person, { handle: "liker", name: "Liker", url: null, bio: "Ops at Acme", website: "https://acme.example" });
+  assert.deepEqual(byPerson.liker!.person, { handle: "liker", name: "Liker", url: null, bio: "Ops at Acme", website: "https://acme.example", company: null, companyDomain: "acme.example" });
   assert.equal(byPerson.liker!.post.author.handle, "asker");
   assert.equal(byPerson.liker!.url, asking.url);
   assert.equal(byPerson.booster!.kind, "repost");

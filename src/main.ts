@@ -3,6 +3,7 @@ import { backfillWatch, collectOnce, type CollectorDeps } from "./collector.ts";
 import { ConfigError, loadConfig } from "./config.ts";
 import { connect } from "./db.ts";
 import { createHttpServer } from "./http.ts";
+import { createJudge } from "./judge.ts";
 import { log } from "./log.ts";
 import { buildSources } from "./sources/index.ts";
 import type { FetchLike } from "./sources/types.ts";
@@ -14,8 +15,10 @@ async function main() {
   const store = createStore(db, config.schema);
   await store.migrate();
 
-  const sources = buildSources(config, { fetch: fetch as unknown as FetchLike, userAgent: config.userAgent });
-  const collector: CollectorDeps = { store, sources, settings: config };
+  const network = { fetch: fetch as unknown as FetchLike, userAgent: config.userAgent };
+  const sources = buildSources(config, network);
+  const judge = config.llm.apiKey ? createJudge(network, { apiKey: config.llm.apiKey, baseUrl: config.llm.baseUrl, model: config.llm.model }) : undefined;
+  const collector: CollectorDeps = { store, sources, settings: config, judge };
   const holder = randomUUID();
 
   let running: Promise<unknown> | null = null;
@@ -40,7 +43,7 @@ async function main() {
     collect,
     backfill: (watch, now) => backfillWatch(collector, watch, now),
   });
-  server.listen(config.port, () => log("info", "scout-signals listening", { port: config.port, sources: sources.map((source) => source.name) }));
+  server.listen(config.port, () => log("info", "scout-signals listening", { port: config.port, sources: sources.map((source) => source.name), aiCheck: judge ? judge.model : "off" }));
 
   const timer = config.collectOnTimer
     ? setInterval(() => {

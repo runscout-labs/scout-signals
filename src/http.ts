@@ -151,12 +151,23 @@ export function createHttpServer(deps: HttpDeps) {
         minScore: number("minScore", 0, 0, 100),
         since,
         before,
+        hideDismissed: params.get("hideDismissed") === "true",
         limit: number("limit", 50, 1, 200),
       });
       return [200, page];
     }
 
+    if (method === "GET" && path === "/v1/usage") {
+      const days = Number(params.get("days") ?? "14");
+      if (!Number.isInteger(days) || days < 1 || days > 90) throw new HttpError(400, "days must be a whole number from 1 to 90");
+      return [200, await deps.store.usage(idField(params, "workspaceId")!, new Date(now().getTime() - days * 86_400_000))];
+    }
+
     const signalMatch = /^\/v1\/signals\/([0-9a-f]{32})$/.exec(path);
+    if (method === "GET" && signalMatch) {
+      const signal = await deps.store.getSignal(idField(params, "workspaceId")!, signalMatch[1]!);
+      return signal ? [200, { signal }] : [404, { error: "signal_not_found" }];
+    }
     if (method === "PATCH" && signalMatch) {
       const input = parseObject(body);
       if (typeof input.status !== "string" || !(SIGNAL_STATUSES as readonly string[]).includes(input.status)) {

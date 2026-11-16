@@ -23,6 +23,10 @@ export type Config = {
   retentionDays: number;
   /** Below this score nothing becomes a signal. */
   minSignalScore: number;
+  /** The AI intent check. Off without an API key. */
+  llm: { apiKey?: string; baseUrl: string; model: string };
+  /** Most calls to the intent model per UTC day. */
+  llmDailyRequests: number;
   bluesky: { handle?: string; appPassword?: string; service?: string };
   youtubeApiKey?: string;
   stackExchange: { key?: string; sites: string[] };
@@ -93,6 +97,12 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     maxProfilesPerSearch: number("MAX_PROFILES_PER_SEARCH", 10, 0, 50),
     retentionDays: number("RETENTION_DAYS", 30, 1, 365),
     minSignalScore: number("MIN_SIGNAL_SCORE", 40, 0, 100),
+    llm: {
+      apiKey: optional("LLM_API_KEY"),
+      baseUrl: optional("LLM_BASE_URL") ?? "https://openrouter.ai/api/v1",
+      model: optional("LLM_MODEL") ?? "openrouter/free",
+    },
+    llmDailyRequests: number("LLM_DAILY_REQUESTS", 300, 0, 100_000),
     bluesky: { handle: blueskyHandle, appPassword: blueskyPassword, service: optional("BLUESKY_SERVICE") },
     youtubeApiKey: optional("YOUTUBE_API_KEY"),
     stackExchange: {

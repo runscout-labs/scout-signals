@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { Intent } from "./intent.ts";
+import { ownDomain } from "./text.ts";
 
 /** The little the store needs from Postgres, so tests can run on an in-process database. */
 export type Db = {
@@ -47,6 +48,8 @@ export type PostRow = {
   authorUrl: string | null;
   authorBio: string | null;
   authorWebsite: string | null;
+  authorCompany: string | null;
+  judgedBy: "rules" | "ai";
   intent: Intent;
   score: number;
   reason: string;
@@ -63,6 +66,8 @@ export type EngagementRow = {
   actorUrl: string | null;
   actorBio: string | null;
   actorWebsite: string | null;
+  actorCompany: string | null;
+  judgedBy: "rules" | "ai";
   body: string | null;
   url: string | null;
   intent: Intent | "engaged";
@@ -118,6 +123,10 @@ export type SignalFilter = {
   since?: Date;
   /** Opaque cursor from the previous page. */
   before?: string;
+  /** Leave out signals the user dismissed. */
+  hideDismissed?: boolean;
+  /** Only this signal. */
+  id?: string;
   limit: number;
 };
 
@@ -217,13 +226,13 @@ export function createStore(db: Db, schema: string) {
     async insertPost(post: PostRow, now: Date) {
       const { rows } = await db.query(
         `insert into ${t("posts")} (id, source, external_id, kind, url, title, body, community, parent_external_id,
-           author_handle, author_name, author_url, author_bio, author_website, intent, score, reason, posted_at, fetched_at, follow_until)
-         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18::timestamptz,$19::timestamptz,$20::timestamptz)
+           author_handle, author_name, author_url, author_bio, author_website, intent, score, reason, posted_at, fetched_at, follow_until, author_company, judged_by)
+         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18::timestamptz,$19::timestamptz,$20::timestamptz,$21,$22)
          on conflict (id) do nothing returning id`,
         [
           post.id, post.source, post.externalId, post.kind, post.url, post.title, post.body, post.community, post.parentExternalId,
           post.authorHandle, post.authorName, post.authorUrl, post.authorBio, post.authorWebsite, post.intent, post.score, post.reason,
-          post.postedAt.toISOString(), now.toISOString(), post.followUntil ? post.followUntil.toISOString() : null,
+          post.postedAt.toISOString(), now.toISOString(), post.followUntil ? post.followUntil.toISOString() : null, post.authorCompany, post.judgedBy,
         ],
       );
       return rows.length > 0;
@@ -265,7 +274,7 @@ export function createStore(db: Db, schema: string) {
     async postsToFollow(now: Date, sources: string[], checkedBefore: Date, limit: number) {
       if (!sources.length || limit <= 0) return [];
       const { rows } = await db.query(
-        `select id, source, external_id, url, author_handle, intent, score, reason from ${t("posts")}
+        `select id, source, external_id, url, title, body, author_handle, intent, score, reason from ${t("posts")}
          where source = any($1::text[]) and follow_until > $2::timestamptz
            and (engagements_checked_at is null or engagements_checked_at < $3::timestamptz)
          order by engagements_checked_at asc nulls first, posted_at desc limit $4`,
@@ -276,6 +285,8 @@ export function createStore(db: Db, schema: string) {
         source: row.source as string,
         externalId: row.external_id as string,
         url: row.url as string,
+        title: (row.title as string | null) ?? "",
+        body: row.body as string,
         authorHandle: row.author_handle as string,
         intent: row.intent as Intent,
         score: Number(row.score),
@@ -291,13 +302,13 @@ export function createStore(db: Db, schema: string) {
 
     async insertEngagement(engagement: EngagementRow, now: Date) {
       const { rows } = await db.query(
-        `insert into ${t("engagements")} (id, post_id, kind, actor_handle, actor_name, actor_url, actor_bio, actor_website, body, url, intent, score, reason, occurred_at, fetched_at)
-         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::timestamptz,$15::timestamptz)
+        `insert into ${t("engagements")} (id, post_id, kind, actor_handle, actor_name, actor_url, actor_bio, actor_website, body, url, intent, score, reason, occurred_at, fetched_at, actor_company, judged_by)
+         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::timestamptz,$15::timestamptz,$16,$17)
          on conflict (id) do nothing returning id`,
         [
           engagement.id, engagement.postId, engagement.kind, engagement.actorHandle, engagement.actorName, engagement.actorUrl,
           engagement.actorBio, engagement.actorWebsite, engagement.body, engagement.url, engagement.intent, engagement.score,
-          engagement.reason, engagement.occurredAt ? engagement.occurredAt.toISOString() : null, now.toISOString(),
+          engagement.reason, engagement.occurredAt ? engagement.occurredAt.toISOString() : null, now.toISOString(), engagement.actorCompany, engagement.judgedBy,
         ],
       );
       return rows.length > 0;
@@ -324,7 +335,8 @@ export function createStore(db: Db, schema: string) {
                 p.source, p.kind as post_kind, p.url as post_url, p.title, p.body as post_body, p.community, p.posted_at,
                 p.author_handle, p.author_name, p.author_url, p.author_bio, p.author_website,
                 e.actor_handle, e.actor_name, e.actor_url, e.actor_bio, e.actor_website, e.body as engagement_body,
-                e.url as engagement_url, e.occurred_at
+                e.url as engagement_url, e.occurred_at,
+                p.author_company, e.actor_company, p.judged_by as post_judged_by, e.judged_by as engagement_judged_by
          from ${t("signals")} s
          join ${t("watches")} w on w.id = s.watch_id
          join ${t("posts")} p on p.id = s.post_id
@@ -336,16 +348,20 @@ export function createStore(db: Db, schema: string) {
            and s.score >= $5
            and ($6::timestamptz is null or s.created_at > $6::timestamptz)
            and ($7::timestamptz is null or (s.created_at, s.id) < ($7::timestamptz, $8::text))
+           and ($10::boolean is not true or s.status <> 'dismissed')
+           and ($11::text is null or s.id = $11)
          order by s.created_at desc, s.id desc
          limit $9`,
         [
           filter.workspaceId, filter.campaignId ?? null, filter.status ?? null, filter.source ?? null, filter.minScore ?? 0,
           filter.since ? filter.since.toISOString() : null, beforeAt, beforeId ?? "", filter.limit + 1,
+          filter.hideDismissed ?? false, filter.id ?? null,
         ],
       );
       const page = rows.slice(0, filter.limit);
       const signals = page.map((row) => {
         const engaged = row.actor_handle !== null && row.actor_handle !== undefined;
+        const website = ((engaged ? row.actor_website : row.author_website) as string | null) ?? null;
         return {
           id: row.id as string,
           workspaceId: row.workspace_id as string,
@@ -366,8 +382,14 @@ export function createStore(db: Db, schema: string) {
             name: ((engaged ? row.actor_name : row.author_name) as string | null) ?? null,
             url: ((engaged ? row.actor_url : row.author_url) as string | null) ?? null,
             bio: ((engaged ? row.actor_bio : row.author_bio) as string | null) ?? null,
-            website: ((engaged ? row.actor_website : row.author_website) as string | null) ?? null,
+            website,
+            /** A company the person named in their own words, when the AI check found one. */
+            company: ((engaged ? row.actor_company : row.author_company) as string | null) ?? null,
+            /** The domain of the site they linked themselves, when it is not a social network. */
+            companyDomain: ownDomain(website) ?? null,
           },
+          /** Whether the rules alone or the AI check decided this was intent. */
+          judgedBy: ((engaged ? row.engagement_judged_by : row.post_judged_by) as string | null) ?? "rules",
           /** What they wrote, when they wrote something. */
           text: ((engaged ? row.engagement_body : row.post_body) as string | null) ?? null,
           url: ((engaged ? row.engagement_url : null) as string | null) ?? (row.post_url as string),
@@ -386,13 +408,58 @@ export function createStore(db: Db, schema: string) {
       return { signals, next: rows.length > filter.limit && last ? `${iso(last.created_at)}|${last.id as string}` : null };
     },
 
+    async getSignal(workspaceId: string, id: string) {
+      return (await this.listSignals({ workspaceId, id, limit: 1 })).signals[0] ?? null;
+    },
+
+    /**
+     * Dismissing a signal also mutes that person for that campaign, so they do
+     * not come back with their next post. Any other status lifts the mute.
+     */
     async updateSignalStatus(id: string, workspaceId: string, status: SignalStatus, now: Date) {
       const { rows } = await db.query(
         `update ${t("signals")} s set status = $3, updated_at = $4::timestamptz
          from ${t("watches")} w where w.id = s.watch_id and s.id = $1 and w.workspace_id = $2 returning s.id`,
         [id, workspaceId, status, now.toISOString()],
       );
-      return rows.length > 0;
+      if (!rows.length) return false;
+      const person = `select s.watch_id, p.source, lower(coalesce(e.actor_handle, p.author_handle)) as handle
+         from ${t("signals")} s join ${t("posts")} p on p.id = s.post_id
+         left join ${t("engagements")} e on e.id = s.engagement_id where s.id = $1`;
+      if (status === "dismissed") {
+        await db.query(`insert into ${t("mutes")} (watch_id, source, handle, created_at) select m.watch_id, m.source, m.handle, $2::timestamptz from (${person}) m on conflict do nothing`, [id, now.toISOString()]);
+      } else {
+        await db.query(`delete from ${t("mutes")} d using (${person}) m where d.watch_id = m.watch_id and d.source = m.source and d.handle = m.handle`, [id]);
+      }
+      return true;
+    },
+
+    /** What a workspace got out of social signals lately: per day, per network, per status. */
+    async usage(workspaceId: string, since: Date) {
+      const base = `from ${t("signals")} s join ${t("watches")} w on w.id = s.watch_id join ${t("posts")} p on p.id = s.post_id
+         where w.workspace_id = $1 and s.created_at > $2::timestamptz`;
+      const params = [workspaceId, since.toISOString()];
+      const [days, sources, statuses, watches] = await Promise.all([
+        db.query(`select to_char(s.created_at at time zone 'UTC', 'YYYY-MM-DD') as day, count(*) as count ${base} group by 1 order by 1`, params),
+        db.query(`select p.source, count(*) as count ${base} group by 1 order by 1`, params),
+        db.query(`select s.status, count(*) as count ${base} group by 1 order by 1`, params),
+        db.query(`select count(*) as watches, coalesce(sum(cardinality(keywords)), 0) as keywords from ${t("watches")} where workspace_id = $1 and enabled`, [workspaceId]),
+      ]);
+      const pairs = (rows: Record<string, unknown>[], key: string) => Object.fromEntries(rows.map((row) => [row[key] as string, Number(row.count)]));
+      return {
+        since: since.toISOString(),
+        signalsByDay: pairs(days.rows, "day"),
+        signalsBySource: pairs(sources.rows, "source"),
+        signalsByStatus: pairs(statuses.rows, "status"),
+        activeWatches: Number(watches.rows[0]?.watches ?? 0),
+        activeKeywords: Number(watches.rows[0]?.keywords ?? 0),
+      };
+    },
+
+    /** Keys are "watchId\nsource\nhandle" in lower case. */
+    async mutes() {
+      const { rows } = await db.query(`select watch_id, source, handle from ${t("mutes")}`);
+      return new Set(rows.map((row) => `${row.watch_id as string}\n${row.source as string}\n${row.handle as string}`));
     },
 
     // ---- opt-outs ----

@@ -62,3 +62,31 @@ This run found one bug, now fixed and covered by a test: two collection runs cou
 | YouTube | Developer policies (ticket 01 research) | Allowed with limits: 30-day storage (enforced here), no combining data from different content owners (a legal question for cross-channel scoring). |
 
 Emailing a person found this way is a separate legal question (GDPR and similar) that this service does not answer.
+
+---
+
+# Addendum, 17 Nov 2026: AI intent check and feed features
+
+Branch `feat/ai-intent-and-feed`.
+
+| Check | Result |
+|---|---|
+| Type check | Clean |
+| Automated tests | 93 of 93 pass (15 new) |
+| Live check with the AI check on (`nvidia/nemotron-3-ultra-550b-a55b:free` through OpenRouter) | 5 of 5 networks OK, 13 model calls, none failed |
+
+New tests cover: reading the model's answer (clean, fenced, wrapped in prose, wrong labels, unknown ids); request shape and the API key; the AI pass removing rule-passed noise; the AI's label replacing the rules'; batching; fallback to rules when the model fails or skips an item; the daily cap; replies judged with the post as context; videos never sent to the model; dismiss mutes a person for one campaign only and restore lifts it; one signal by id, workspace-scoped; usage totals; company-domain detection.
+
+## Live result with the AI check
+
+Same three keywords as before, 43.6 seconds.
+
+| Network | Posts matched | Passed the rules, read by AI | Turned down by AI | Author signals left |
+|---|---|---|---|---|
+| Hacker News | 85 | 29 | 26 | 3 |
+| Bluesky | 110 | 20 | 15 | 5 |
+| Stack Exchange | 2 | 1 | 0 | 1 |
+| Lemmy | 19 | 4 | 4 | 0 |
+| Mastodon | 47 | 4 | 4 | 0 |
+
+The rules alone gave 60 author signals on these keywords; with the AI check 9 are left. Read by hand, the 9 are mostly real ("What is the open source alternative to Entra?", "I'm breaking up with Adobe… couldn't find a viable alternative to Illustrator"). One is still a stretch (a comment speculating about a technology). The keywords used here are deliberately broad; a campaign's own keywords will be narrower.

@@ -11,6 +11,7 @@ export const settings: CollectorSettings = {
   maxProfilesPerSearch: 10,
   retentionDays: 30,
   minSignalScore: 40,
+  llmDailyRequests: 100,
 };
 
 export const ASKING = "Can anyone recommend a good CRM for a small agency? We have outgrown spreadsheets.";

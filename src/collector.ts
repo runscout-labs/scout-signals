@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Config } from "./config.ts";
-import { classify, engagementScore, type Classification } from "./intent.ts";
+import { classify, engagementScore, labelForIntent, scoreForIntent, type Classification } from "./intent.ts";
+import { JUDGE_BATCH_SIZE, type Judge, type JudgeItem } from "./judge.ts";
 import { log } from "./log.ts";
 import { SourceError, sleep as realSleep } from "./sources/http.ts";
 import type { Author, FoundEngagement, FoundPost, Source } from "./sources/types.ts";
@@ -18,12 +19,15 @@ export type CollectorSettings = Pick<
   | "maxProfilesPerSearch"
   | "retentionDays"
   | "minSignalScore"
+  | "llmDailyRequests"
 >;
 
 export type CollectorDeps = {
   store: Store;
   sources: Source[];
   settings: CollectorSettings;
+  /** The AI pass over what the rules let through. Without it the rules decide alone. */
+  judge?: Judge;
   now?: () => Date;
   sleep?: (ms: number) => Promise<void>;
   /** Pause between two calls to the same network. */
@@ -43,6 +47,9 @@ export type SourceStats = {
   signals: number;
   postsFollowed: number;
   engagementsNew: number;
+  /** Items read by the AI pass, and how many of those it turned down. */
+  aiChecked: number;
+  aiRejected: number;
   errors: string[];
 };
 
@@ -98,7 +105,7 @@ export async function runCycle(deps: CollectorDeps): Promise<CycleStats> {
   const deadline = Date.now() + (deps.maxCycleMs ?? 20 * 60_000);
   const now = started;
 
-  const [watches, optOuts, cursors] = await Promise.all([store.listWatches({ enabledOnly: true }), store.optOuts(), store.cursors()]);
+  const [watches, optOuts, cursors, mutes] = await Promise.all([store.listWatches({ enabledOnly: true }), store.optOuts(), store.cursors(), store.mutes()]);
 
   // source -> keyword -> the watches that want it
   const wanted = new Map<string, Map<string, Watch[]>>();
@@ -113,9 +120,54 @@ export async function runCycle(deps: CollectorDeps): Promise<CycleStats> {
 
   const stats: CycleStats = { startedAt: started.toISOString(), finishedAt: "", watches: watches.length, deletedPosts: 0, sources: {} };
 
-  async function saveSignals(watchers: Watch[], text: string, signal: Omit<Parameters<Store["insertSignal"]>[0], "watchId">, counters: SourceStats) {
+  type Judged = Classification & { judgedBy: "rules" | "ai"; company?: string };
+  let aiAvailable = Boolean(deps.judge);
+
+  /**
+   * Starts from the rules' answer for every item, then lets the AI pass read
+   * the ones the rules would turn into signals. If the model fails or the
+   * daily cap is reached, the rules' answer stands for the rest of the cycle.
+   */
+  async function judgeItems(items: Array<JudgeItem & { rules: Classification }>, counters: SourceStats) {
+    const result = new Map<string, Judged>(items.map((item) => [item.id, { ...item.rules, judgedBy: "rules" as const }]));
+    const candidates = items.filter((item) => isSignal(item.rules, settings.minSignalScore));
+    for (let index = 0; index < candidates.length && aiAvailable && deps.judge; index += JUDGE_BATCH_SIZE) {
+      const batch = candidates.slice(index, index + JUDGE_BATCH_SIZE);
+      if (!(await store.takeBudget("llm", now, 1, settings.llmDailyRequests))) {
+        aiAvailable = false;
+        break;
+      }
+      let verdicts: Awaited<ReturnType<Judge["judge"]>>;
+      try {
+        verdicts = await deps.judge.judge(batch.map(({ id, keyword, text, context }) => ({ id, keyword, text, context })));
+      } catch (error) {
+        aiAvailable = false;
+        counters.errors.push(`ai check: ${errorText(error)}`);
+        if (!deps.quiet) log("warn", "ai intent check failed; using the rules", { error });
+        break;
+      }
+      for (const item of batch) {
+        const verdict = verdicts.get(item.id);
+        if (!verdict) continue;
+        counters.aiChecked++;
+        if (verdict.intent === "noise") {
+          counters.aiRejected++;
+          result.set(item.id, { intent: "noise", score: 0, reason: `AI check: ${verdict.reason}`, judgedBy: "ai" });
+        } else if (verdict.intent !== "engaging") {
+          // Same kind as the rules found: keep their score. Otherwise use the standard score for the AI's kind.
+          const score = verdict.intent === item.rules.intent ? item.rules.score : scoreForIntent(verdict.intent);
+          result.set(item.id, { intent: verdict.intent, score, reason: `${labelForIntent(verdict.intent)}: ${verdict.reason}`, judgedBy: "ai", company: verdict.company });
+        }
+      }
+    }
+    return result;
+  }
+
+  const isMuted = (watch: Watch, source: string, handle: string) => mutes.has(`${watch.id}\n${source}\n${handle.toLowerCase()}`);
+
+  async function saveSignals(watchers: Watch[], text: string, person: { source: string; handle: string }, signal: Omit<Parameters<Store["insertSignal"]>[0], "watchId">, counters: SourceStats) {
     for (const watch of watchers) {
-      if (isExcluded(watch, text)) continue;
+      if (isExcluded(watch, text) || isMuted(watch, person.source, person.handle)) continue;
       if (await store.insertSignal({ ...signal, watchId: watch.id }, now)) counters.signals++;
     }
   }
@@ -162,12 +214,26 @@ export async function runCycle(deps: CollectorDeps): Promise<CycleStats> {
     const known = await store.existingPosts(matching.map((post) => postId(source.name, post.externalId)));
     let profilesLeft = settings.maxProfilesPerSearch;
 
+    // New posts are judged together, so the AI pass reads them in batches.
+    // A video is only context for its comments, so it never goes to the AI pass.
+    const fresh = [...new Map(matching.map((post) => [postId(source.name, post.externalId), post])).entries()].filter(([id]) => !known.has(id));
+    const rulesOnly = new Map(fresh.map(([id, post]) => [id, { ...classify(ownWords(post)), judgedBy: "rules" as const }]));
+    const judgedPosts: Map<string, Judged> = source.followEveryPost
+      ? rulesOnly
+      : await judgeItems(
+          fresh.map(([id, post]) => ({ id, keyword, text: ownWords(post), context: post.kind === "comment" ? post.title : undefined, rules: rulesOnly.get(id)! })),
+          counters,
+        );
+
     for (const post of matching) {
       const id = postId(source.name, post.externalId);
       const text = ownWords(post);
       let classification: Classification | undefined = known.get(id);
-      if (!classification) {
-        classification = classify(text);
+      const judged = judgedPosts.get(id);
+      if (!classification && judged) {
+        classification = judged;
+        // The same post twice in one answer is stored once.
+        known.set(id, { ...judged, kind: post.kind });
         const worthy = isSignal(classification, settings.minSignalScore);
         let author: Author = post.author;
         if (worthy && !source.followEveryPost && source.profile && profilesLeft > 0) {
@@ -191,6 +257,8 @@ export async function runCycle(deps: CollectorDeps): Promise<CycleStats> {
             authorUrl: author.url ?? null,
             authorBio: author.bio ? truncate(author.bio, 1000) : null,
             authorWebsite: author.website ?? null,
+            authorCompany: judged.company ?? null,
+            judgedBy: judged.judgedBy,
             intent: classification.intent,
             score: classification.score,
             reason: classification.reason,
@@ -201,10 +269,11 @@ export async function runCycle(deps: CollectorDeps): Promise<CycleStats> {
         );
         if (inserted) counters.postsNew++;
       }
+      if (!classification) continue;
       await store.addPostKeyword(id, keyword);
       // On networks where the post is only context (a video), its uploader is not a signal.
       if (!source.followEveryPost && isSignal(classification, settings.minSignalScore)) {
-        await saveSignals(watchers, text, { postId: id, engagementId: null, keyword, kind: post.kind, intent: classification.intent, score: classification.score, reason: classification.reason }, counters);
+        await saveSignals(watchers, text, { source: source.name, handle: post.author.handle }, { postId: id, engagementId: null, keyword, kind: post.kind, intent: classification.intent, score: classification.score, reason: classification.reason }, counters);
       }
     }
 
@@ -254,15 +323,27 @@ export async function runCycle(deps: CollectorDeps): Promise<CycleStats> {
       const keywords = await store.postKeywords(post.id);
       const watchers = [...new Map(keywords.flatMap((keyword) => (watchersByKeyword.get(keyword) ?? []).map((watch) => [watch.id, { watch, keyword }] as const))).values()];
 
-      for (const engagement of engagements.slice(0, settings.maxEngagementsPerPost * 3)) {
+      const usable = engagements.slice(0, settings.maxEngagementsPerPost * 3).filter((engagement) => {
         const handle = engagement.actor.handle;
-        if (!handle || handle.toLowerCase() === post.authorHandle.toLowerCase() || isOptedOut(optOuts, source.name, handle)) continue;
-        let judged: { intent: Classification["intent"] | "engaged"; score: number; reason: string };
+        return Boolean(handle) && handle.toLowerCase() !== post.authorHandle.toLowerCase() && !isOptedOut(optOuts, source.name, handle);
+      });
+      const judgedReplies = await judgeItems(
+        usable.flatMap((engagement) =>
+          engagement.kind === "reply" && engagement.text && engagement.externalId
+            ? [{ id: `${post.id}|reply|${engagement.externalId}`, keyword: keywords[0] ?? "", text: engagement.text, context: post.title || post.body, rules: classify(engagement.text) }]
+            : [],
+        ),
+        counters,
+      );
+
+      for (const engagement of usable) {
+        const handle = engagement.actor.handle;
+        let judged: { intent: Classification["intent"] | "engaged"; score: number; reason: string; judgedBy?: "rules" | "ai"; company?: string };
         let id: string;
         if (engagement.kind === "reply") {
           if (!engagement.text || !engagement.externalId) continue;
-          judged = classify(engagement.text);
           id = `${post.id}|reply|${engagement.externalId}`;
+          judged = judgedReplies.get(id)!;
         } else {
           // Liking a video or a noise post says nothing; liking an intent post is a weak signal.
           if (source.followEveryPost || post.intent === "noise") continue;
@@ -282,6 +363,8 @@ export async function runCycle(deps: CollectorDeps): Promise<CycleStats> {
             actorUrl: engagement.actor.url ?? null,
             actorBio: engagement.actor.bio ? truncate(engagement.actor.bio, 1000) : null,
             actorWebsite: engagement.actor.website ?? null,
+            actorCompany: judged.company ?? null,
+            judgedBy: judged.judgedBy ?? "rules",
             body: engagement.text ? truncate(engagement.text, MAX_BODY_CHARS) : null,
             url: engagement.url ?? null,
             intent: judged.intent,
@@ -293,7 +376,7 @@ export async function runCycle(deps: CollectorDeps): Promise<CycleStats> {
         );
         if (inserted) counters.engagementsNew++;
         for (const { watch, keyword } of watchers) {
-          await saveSignals([watch], engagement.text ?? "", { postId: post.id, engagementId: id, keyword, kind: engagement.kind, intent: judged.intent, score: judged.score, reason: judged.reason }, counters);
+          await saveSignals([watch], engagement.text ?? "", { source: source.name, handle }, { postId: post.id, engagementId: id, keyword, kind: engagement.kind, intent: judged.intent, score: judged.score, reason: judged.reason }, counters);
         }
       }
       await store.markEngagementsChecked(post.id, now);
@@ -302,7 +385,7 @@ export async function runCycle(deps: CollectorDeps): Promise<CycleStats> {
 
   await Promise.all(
     sources.map(async (source) => {
-      const counters: SourceStats = { searches: 0, skippedNotDue: 0, skippedBudget: 0, failed: 0, postsFound: 0, postsNew: 0, signals: 0, postsFollowed: 0, engagementsNew: 0, errors: [] };
+      const counters: SourceStats = { searches: 0, skippedNotDue: 0, skippedBudget: 0, failed: 0, postsFound: 0, postsNew: 0, signals: 0, postsFollowed: 0, engagementsNew: 0, aiChecked: 0, aiRejected: 0, errors: [] };
       stats.sources[source.name] = counters;
       try {
         // Least recently searched first, so a tight daily budget is shared by all keywords in turn.

@@ -64,3 +64,31 @@ export function firstUrl(text: string | undefined | null) {
 export function truncate(text: string, max: number) {
   return text.length <= max ? text : `${text.slice(0, max - 1).trimEnd()}…`;
 }
+
+/** Hosts that say nothing about where a person works. */
+const GENERIC_HOSTS = [
+  "linkedin.com", "twitter.com", "x.com", "github.com", "github.io", "gitlab.com", "gitlab.io", "codeberg.org", "sr.ht",
+  "medium.com", "substack.com", "youtube.com", "youtu.be", "facebook.com", "instagram.com", "tiktok.com", "threads.net",
+  "linktr.ee", "beacons.ai", "carrd.co", "about.me", "bio.link", "bsky.app", "bsky.social", "mastodon.social", "reddit.com",
+  "ycombinator.com", "wordpress.com", "blogspot.com", "tumblr.com", "notion.site", "notion.so", "t.me", "discord.gg",
+  "discord.com", "twitch.tv", "patreon.com", "ko-fi.com", "buymeacoffee.com", "stackoverflow.com", "stackexchange.com",
+  "keybase.io", "gmail.com", "google.com", "wikipedia.org", "bit.ly", "calendly.com", "dev.to", "hashnode.dev",
+  "neocities.org", "lemmy.world", "pages.dev", "vercel.app", "netlify.app", "herokuapp.com", "web.app", "itch.io",
+];
+
+/**
+ * The domain of a site a person linked on their own profile, when it could be
+ * a company or personal domain. Social networks and link pages give nothing.
+ */
+export function ownDomain(url: string | null | undefined) {
+  if (!url) return undefined;
+  let host: string;
+  try {
+    host = new URL(/^https?:\/\//i.test(url) ? url : `https://${url}`).hostname.toLowerCase().replace(/^www\./, "");
+  } catch {
+    return undefined;
+  }
+  if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(host)) return undefined;
+  if (GENERIC_HOSTS.some((generic) => host === generic || host.endsWith(`.${generic}`))) return undefined;
+  return host;
+}

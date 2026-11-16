@@ -147,3 +147,19 @@ alter table __SCHEMA__.opt_outs enable row level security;
 alter table __SCHEMA__.usage enable row level security;
 alter table __SCHEMA__.leases enable row level security;
 alter table __SCHEMA__.runs enable row level security;
+
+-- Added with the AI intent check: who judged the item, and a company the author named.
+alter table __SCHEMA__.posts add column if not exists judged_by text not null default 'rules';
+alter table __SCHEMA__.posts add column if not exists author_company text;
+alter table __SCHEMA__.engagements add column if not exists judged_by text not null default 'rules';
+alter table __SCHEMA__.engagements add column if not exists actor_company text;
+
+-- Dismissing a signal mutes that person for that campaign: no new signals from them.
+create table if not exists __SCHEMA__.mutes (
+  watch_id text not null references __SCHEMA__.watches (id) on delete cascade,
+  source text not null,
+  handle text not null,
+  created_at timestamptz not null default now(),
+  primary key (watch_id, source, handle)
+);
+alter table __SCHEMA__.mutes enable row level security;

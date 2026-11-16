@@ -13,6 +13,7 @@ import { writeFileSync } from "node:fs";
 import { PGlite } from "@electric-sql/pglite";
 import { runCycle } from "../src/collector.ts";
 import { loadConfig } from "../src/config.ts";
+import { createJudge } from "../src/judge.ts";
 import { buildSources } from "../src/sources/index.ts";
 import type { FetchLike } from "../src/sources/types.ts";
 import { createStore, type Db } from "../src/store.ts";
@@ -51,6 +52,7 @@ const db: Db = {
 const store = createStore(db, "signals");
 await store.migrate();
 const sources = buildSources(config, { fetch: countingFetch, userAgent: config.userAgent });
+const judge = config.llm.apiKey ? createJudge({ fetch: countingFetch, userAgent: config.userAgent }, { apiKey: config.llm.apiKey, baseUrl: config.llm.baseUrl, model: config.llm.model }) : undefined;
 await store.upsertWatch({ workspaceId: "live-check", campaignId: "live-check", keywords: keywords.map((keyword) => keyword.toLowerCase()), excludeKeywords: [], sources: [], enabled: true }, new Date());
 
 const lines: string[] = [];
@@ -60,17 +62,19 @@ const say = (line = "") => {
 };
 
 const started = Date.now();
-const first = await runCycle({ store, sources, settings: config, quiet: true });
+const first = await runCycle({ store, sources, settings: config, judge, quiet: true });
 // A second cycle straight away must find nothing due and add nothing.
-const second = await runCycle({ store, sources, settings: config, quiet: true });
+const second = await runCycle({ store, sources, settings: config, judge, quiet: true });
 const seconds = ((Date.now() - started) / 1000).toFixed(1);
 
 say(`# Live check, ${new Date().toISOString()}`);
 say();
 say(`Keywords: ${keywords.map((keyword) => `"${keyword}"`).join(", ")}. Look-back ${config.lookbackDays} days, cap ${config.maxPostsPerKeyword} posts per keyword. Took ${seconds}s.`);
 say();
-say("| Source | Searches | Failed | Posts matched | Signals | Posts followed | Engager signals | Result |");
-say("|---|---|---|---|---|---|---|---|");
+say(`AI intent check: ${judge ? judge.model : "off (no LLM_API_KEY)"}.`);
+say();
+say("| Source | Searches | Failed | Posts matched | AI read | AI turned down | Signals | Posts followed | Engager signals | Result |");
+say("|---|---|---|---|---|---|---|---|---|---|");
 let allOk = true;
 for (const source of sources) {
   const stats = first.sources[source.name]!;
@@ -79,7 +83,7 @@ for (const source of sources) {
   const repeatOk = again.searches === 0 && again.postsNew === 0 && again.signals === 0;
   if (!ok || !repeatOk) allOk = false;
   const result = !ok ? `FAILED: ${truncate(stats.errors[0] ?? "did not search every keyword", 120)}` : !repeatOk ? "FAILED: second cycle was not empty" : "OK";
-  say(`| ${source.label} | ${stats.searches} | ${stats.failed} | ${stats.postsFound} | ${stats.signals - stats.engagementsNew} | ${stats.postsFollowed} | ${stats.engagementsNew} | ${result} |`);
+  say(`| ${source.label} | ${stats.searches} | ${stats.failed} | ${stats.postsFound} | ${stats.aiChecked} | ${stats.aiRejected} | ${stats.signals - stats.engagementsNew} | ${stats.postsFollowed} | ${stats.engagementsNew} | ${result} |`);
 }
 say();
 say("Requests made:");
