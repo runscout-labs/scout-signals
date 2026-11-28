@@ -24,3 +24,8 @@ services:
         value: "3"
       - key: DB_SCHEMA
         value: signals
+      # AI intent check. Leave LLM_API_KEY empty to run on rules only.
+      # Defaults to OpenRouter's free models; for another OpenAI-compatible
+      # provider also set LLM_BASE_URL and LLM_MODEL in the dashboard.
+      - key: LLM_API_KEY
+        sync: false
